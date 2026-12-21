@@ -22,7 +22,9 @@ UTC = dt.timezone.utc
 SCHEMA_VERSION = 2
 CALENDAR_TTL = dt.timedelta(hours=24)
 TWSE_URL = "https://www.twse.com.tw/holidaySchedule/holidaySchedule?response=html"
+TWSE_YEAR_URL = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&date={year}0101"
 CBOE_URL = "https://www.cboe.com/us/options/holidays/csv/"
+CBOE_HTML_URL = "https://www.cboe.com/about/hours/us-options/"
 TAIPEI_EOC_URL = "https://eoc.gov.taipei/News?MenuId=51"
 TAIPEI_CLOSURE_HISTORY_URL = "https://dop.gov.taipei/cp.aspx?n=EFE42F770DFD63FB"
 KNOWN_VERIFIED_TAIWAN_EXCEPTIONAL_CLOSURES = (
@@ -124,6 +126,78 @@ def parse_twse_calendar(body):
     if not years:
         raise ValueError("TWSE calendar format changed or contains no dated rows")
     return {"closedDates": sorted(closed), "years": sorted(years)}
+
+
+def parse_twse_year_calendar(body, year):
+    payload = json.loads(body)
+    if (not isinstance(payload, dict) or payload.get("stat") != "ok"
+            or payload.get("date") != f"{year}0101"
+            or payload.get("fields", [])[:2] != ["日期", "名稱"]):
+        raise ValueError("TWSE specific-year response did not match the requested year/schema")
+    dates = {}
+    for row in payload.get("data", []):
+        if not isinstance(row, list) or len(row) < 2 or not isinstance(row[1], str) or not row[1].strip():
+            raise ValueError("TWSE specific-year response has an invalid row")
+        day = dt.date.fromisoformat(row[0])
+        if day.year != year or day in dates:
+            raise ValueError("TWSE specific-year response has mixed or duplicate dates")
+        name = row[1]
+        dates[day] = "交易日" not in name or "無交易" in name or "休市" in name
+    if len(dates) < 8 or dt.date(year, 1, 1) not in dates:
+        raise ValueError("TWSE specific-year table is incomplete")
+    return {"years": [year], "closedDates": sorted(day.isoformat() for day, closed in dates.items() if closed)}
+
+
+def _needed_years(local_date):
+    years = {local_date.year}
+    # At the turn of the year, previous/next valid sessions can straddle years.
+    if local_date.month == 12 and local_date.day >= 21:
+        years.add(local_date.year + 1)
+    if local_date.month == 1 and local_date.day <= 10:
+        years.add(local_date.year - 1)
+    return years
+
+
+def _merge_calendar_segments(*calendars):
+    return {
+        "years": sorted({year for calendar in calendars for year in calendar["years"]}),
+        "closedDates": sorted({day for calendar in calendars for day in calendar["closedDates"]}),
+    }
+
+
+def parse_cboe_options_html(body):
+    chunks = list(re.finditer(r"<h[2-5]\b[^>]*>\s*(20\d{2})\s+Options Holiday Schedule\s*</h[2-5]>", body, re.I))
+    closed = set()
+    years = set()
+    for i, header in enumerate(chunks):
+        year = int(header.group(1))
+        segment = body[header.end():chunks[i+1].start() if i+1 < len(chunks) else len(body)]
+        table = re.search(r"<table\b[^>]*>.*?</table>", segment, re.I | re.S)
+        if table is None:
+            continue
+        parser = _TableRows()
+        parser.feed(table.group())
+        header_row = ["holiday", "date", "regular trading hours"]
+        if not parser.rows or [cell.lower() for cell in parser.rows[0]][:3] != header_row:
+            continue
+        seen = set()
+        segment_closed = set()
+        for row in parser.rows[1:]:
+            if len(row) < 3 or not row[2].strip():
+                raise ValueError("Cboe official HTML has an ambiguous regular trading hours row")
+            day = dt.datetime.strptime(f"{row[1]} {year}", "%B %d %Y").date()
+            if day in seen:
+                raise ValueError("Cboe official HTML contains a duplicate holiday")
+            seen.add(day)
+            if row[2].lower() in {"none", "closed"}:
+                segment_closed.add(day.isoformat())
+        if len(seen) < 8 or (max(seen) - min(seen)).days < 300:
+            raise ValueError("Cboe official HTML holiday table is incomplete")
+        years.add(year)
+        closed |= segment_closed
+    if not years:
+        raise ValueError("Cboe official Options HTML holiday tables unavailable")
+    return {"years": sorted(years), "closedDates": sorted(closed)}
 
 
 def parse_cboe_calendar(body):
@@ -373,7 +447,8 @@ def _valid_cached_calendar(path, now):
         age = now.astimezone(UTC) - checked.astimezone(UTC)
         if age < dt.timedelta(0) or age > CALENDAR_TTL:
             return None
-        if now.year not in cached["twse"]["years"] or now.year not in cached["cboe"]["years"]:
+        if (not _needed_years(now.astimezone(TAIPEI).date()).issubset(cached["twse"]["years"])
+                or not _needed_years(now.astimezone(NEW_YORK).date()).issubset(cached["cboe"]["years"])):
             return None
         return cached
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -385,13 +460,37 @@ def load_calendars(now=None, cache_dir=".calendar-cache", deadline=None):
     cache_path = os.path.join(cache_dir, "market-calendar.json")
     prior = _verified_cached_calendar(cache_path)
     try:
-        twse_text = _request_text(TWSE_URL, deadline) if deadline is not None else _request_text(TWSE_URL)
-        cboe_text = _request_text(CBOE_URL, deadline) if deadline is not None else _request_text(CBOE_URL)
-        eoc_text = _request_text(TAIPEI_EOC_URL, deadline) if deadline is not None else _request_text(TAIPEI_EOC_URL)
-        twse = parse_twse_calendar(twse_text)
-        cboe = parse_cboe_calendar(cboe_text)
-        if now.year not in twse["years"] or now.year not in cboe["years"]:
-            raise ValueError("official calendars do not cover the current year")
+        def request(url):
+            return _request_text(url, deadline) if deadline is not None else _request_text(url)
+        tw_years = _needed_years(now.astimezone(TAIPEI).date())
+        us_years = _needed_years(now.astimezone(NEW_YORK).date())
+        phase = "TWSE"
+        twse_parts, twse_evidence = [], []
+        for year in sorted(tw_years):
+            body = request(TWSE_YEAR_URL.format(year=year))
+            twse_parts.append(parse_twse_year_calendar(body, year))
+            twse_evidence.append(body)
+        twse = _merge_calendar_segments(*twse_parts)
+        twse_text = "\n".join(twse_evidence)
+        phase = "CBOE"
+        try:
+            cboe_text = request(CBOE_URL)
+            cboe = parse_cboe_calendar(cboe_text)
+        except (ValueError, RuntimeError):
+            cboe_text = ""
+            cboe = {"years": [], "closedDates": []}
+        if not us_years.issubset(cboe["years"]):
+            html_body = request(CBOE_HTML_URL)
+            html_cal = parse_cboe_options_html(html_body)
+            missing = us_years - set(cboe["years"])
+            supplementary = {"years": sorted(set(html_cal["years"]) & missing),
+                             "closedDates": [day for day in html_cal["closedDates"] if int(day[:4]) in missing]}
+            cboe = _merge_calendar_segments(cboe, supplementary)
+            cboe_text += "\n" + html_body
+        if not us_years.issubset(cboe["years"]):
+            raise ValueError("Cboe official calendars do not cover required years")
+        phase = "TAIPEI_EOC"
+        eoc_text = request(TAIPEI_EOC_URL)
         prior_records = prior.get("specialClosures", []) if prior else []
         by_date = {item["date"]: item for item in KNOWN_VERIFIED_TAIWAN_EXCEPTIONAL_CLOSURES}
         for item in prior_records:
@@ -433,7 +532,7 @@ def load_calendars(now=None, cache_dir=".calendar-cache", deadline=None):
             cached["cacheUsed"] = True
             cached["cacheReason"] = type(error).__name__
             return cached
-        raise CalendarUnavailable(f"official calendar unavailable: {type(error).__name__}") from error
+        raise CalendarUnavailable(f"official calendar unavailable: {phase}/{type(error).__name__}") from error
 
 
 def _is_open(day, calendar):
