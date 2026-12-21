@@ -12,6 +12,11 @@ from market_health import (
     TAIPEI_CLOSURE_HISTORY_URL,
     TAIPEI_EOC_URL,
     TWSE_URL,
+    TWSE_YEAR_URL,
+    CBOE_URL,
+    CBOE_HTML_URL,
+    parse_twse_year_calendar,
+    parse_cboe_options_html,
     _request_text,
     expected_taiwan_session,
     expected_us_session,
@@ -57,7 +62,49 @@ TAIPEI_HISTORY_FIXTURE = """
 """
 
 
+def year_json(year):
+    return json.dumps({"stat": "ok", "date": f"{year}0101", "fields": ["日期", "名稱", "說明"], "data": [
+        [f"{year}-{day}", name, ""] for day, name in (
+            ("01-01", "開國紀念日"), ("02-11", "農曆春節前最後交易日"), ("02-12", "市場無交易"),
+            ("04-06", "補假"), ("06-19", "端午節"), ("09-25", "中秋節"),
+            ("09-28", "教師節"), ("12-25", "行憲紀念日"), ("12-31", "最後交易日"),
+        )
+    ]})
+
+
+TWSE_YEAR_FIXTURE = year_json(2026)
+
+
+def cboe_html(year):
+    days = ["January 1", "January 18", "February 15", "March 26", "May 31", "June 18",
+            "July 5", "September 6", "November 25", "November 26", "December 24", "December 25"]
+    rows = "".join(f"<tr><td>Holiday</td><td>{day}</td><td>{'09:30 - 13:00' if day == 'November 26' else 'None'}</td></tr>" for day in days)
+    return f"<h3>{year} Options Holiday Schedule</h3><table><tr><th>Holiday</th><th>Date</th><th>Regular Trading Hours</th></tr>{rows}</table>"
+
+
 class MarketCalendarTests(unittest.TestCase):
+    def test_explicit_year_refuses_wrong_year(self):
+        with self.assertRaisesRegex(ValueError, "requested year"):
+            parse_twse_year_calendar(year_json(2027), 2026)
+
+    def test_boundary_loads_both_twse_years_and_supplements_cboe(self):
+        now = dt.datetime(2026, 12, 30, 15, 0, tzinfo=TAIPEI)
+        fixtures = {
+            TWSE_YEAR_URL.format(year=2026): year_json(2026),
+            TWSE_YEAR_URL.format(year=2027): year_json(2027),
+            CBOE_URL: CBOE_FIXTURE, CBOE_HTML_URL: cboe_html(2027),
+            TAIPEI_EOC_URL: EOC_FIXTURE, TAIPEI_CLOSURE_HISTORY_URL: TAIPEI_HISTORY_FIXTURE,
+        }
+        with tempfile.TemporaryDirectory() as directory, patch("market_health._request_text", side_effect=fixtures.__getitem__):
+            result = load_calendars(now, directory)
+        self.assertEqual(result["twse"]["years"], [2026, 2027])
+        self.assertEqual(result["cboe"]["years"], [2026, 2027])
+        self.assertIn("2026-12-25", result["twse"]["closedDates"])
+        self.assertIn("2027-01-01", result["twse"]["closedDates"])
+        self.assertIn("2027-01-01", result["cboe"]["closedDates"])
+        self.assertNotIn("2027-11-26", result["cboe"]["closedDates"])
+        self.assertEqual(taiwan_next_due(now, dt.date(2026, 12, 31), result["twse"]).date(), dt.date(2027, 1, 4))
+
     def test_twse_tls_relaxes_only_strict_profile_and_keeps_trust_checks(self):
         class Response:
             def __enter__(self):
@@ -132,7 +179,7 @@ class MarketCalendarTests(unittest.TestCase):
         now = dt.datetime(2026, 10, 1, 12, 0, tzinfo=TAIPEI)
         with tempfile.TemporaryDirectory() as directory:
             with patch("market_health._request_text", side_effect=[
-                TWSE_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE,
+                TWSE_YEAR_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE,
             ]):
                 calendars = load_calendars(now, directory)
         self.assertIn("2026-07-10", calendars["twse"]["closedDates"])
@@ -215,7 +262,7 @@ class MarketCalendarTests(unittest.TestCase):
     def test_cached_calendar_is_used_only_inside_24_hour_window(self):
         now = dt.datetime(2026, 9, 29, 7, 0, tzinfo=TAIPEI)
         with tempfile.TemporaryDirectory() as directory:
-            with patch("market_health._request_text", side_effect=[TWSE_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE]):
+            with patch("market_health._request_text", side_effect=[TWSE_YEAR_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE]):
                 first = load_calendars(now, directory)
             self.assertFalse(first["cacheUsed"])
             with patch("market_health._request_text", side_effect=RuntimeError("offline")):
@@ -228,7 +275,7 @@ class MarketCalendarTests(unittest.TestCase):
     def test_corrupt_calendar_cache_is_rejected(self):
         now = dt.datetime(2026, 9, 29, 7, 0, tzinfo=TAIPEI)
         with tempfile.TemporaryDirectory() as directory:
-            with patch("market_health._request_text", side_effect=[TWSE_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE]):
+            with patch("market_health._request_text", side_effect=[TWSE_YEAR_FIXTURE, CBOE_FIXTURE, EOC_FIXTURE, TAIPEI_HISTORY_FIXTURE]):
                 load_calendars(now, directory)
             path = os.path.join(directory, "market-calendar.json")
             with open(path, encoding="utf-8") as file:
