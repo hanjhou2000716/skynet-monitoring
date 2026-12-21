@@ -437,6 +437,7 @@ def market_snapshot(now=None, cache_dir=".calendar-cache", history_cache_dir=".m
         expected_us = expected_us_session(now, calendars["cboe"])
         calendar_contract = build_calendar_contract(calendars)
     except CalendarUnavailable as error:
+        print(f"Calendar unavailable: {error}", flush=True)
         calendars = None
         expected_tw = expected_us = None
         calendar_contract = {"status": "unavailable", "reasonCode": "CALENDAR_UNVERIFIED"}
@@ -622,7 +623,8 @@ def market_snapshot(now=None, cache_dir=".calendar-cache", history_cache_dir=".m
                 ny_today.weekday() < 5 and ny_today.isoformat() not in calendars["cboe"]["closedDates"],
                 us_reason, market="us",
             )
-        except CalendarUnavailable:
+        except CalendarUnavailable as error:
+            print(f"Calendar next-session projection unavailable: {error}", flush=True)
             calendar_contract = {"status": "unavailable", "reasonCode": "CALENDAR_UNVERIFIED"}
             markets = {
                 "taiwan": {"status": "calendar_unverified", "latestSessionDate": None,
