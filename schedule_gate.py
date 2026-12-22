@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+AFTERNOON_NATIVE_SCHEDULES = frozenset({"49 6 * * *", "19 7 * * *", "45 7 * * *"})
 STATUS_URL = "https://hanjhou2000716.github.io/skynet-monitoring/status.json"
 GITHUB_RUN_URL = "https://api.github.com/repos/hanjhou2000716/skynet-monitoring/actions/runs/{}"
 GITHUB_RUN_ARTIFACTS_URL = "https://api.github.com/repos/hanjhou2000716/skynet-monitoring/actions/runs/{}/artifacts?per_page=100"
@@ -132,8 +133,15 @@ def fetch_public_status(url=STATUS_URL):
 
 
 def decide(event_name, commit, now, payload=None, fetcher=fetch_public_status,
-           run_checker=fetch_run_success, window_checker=fetch_window_has_no_newer_failures):
+           run_checker=fetch_run_success, window_checker=fetch_window_has_no_newer_failures,
+           *, schedule_expression=None):
     target_date, window = target_window(now)
+    if event_name == "schedule" and schedule_expression in AFTERNOON_NATIVE_SCHEDULES:
+        local_now = now.replace(tzinfo=TAIPEI) if now.tzinfo is None else now.astimezone(TAIPEI)
+        # A delayed afternoon cron must not run in or impersonate the next
+        # morning window. Other trigger types retain the original routing.
+        if (local_now.hour, local_now.minute) < (14, 45):
+            return False, "SKIP_DELAYED_AFTERNOON_OUTSIDE_WINDOW", local_now.date().isoformat(), "afternoon"
     if event_name in ("push", "workflow_dispatch"):
         return True, "RUN_MANUAL_OR_PUSH", target_date, window
     if payload is None:
@@ -156,7 +164,9 @@ def main():
     now = dt.datetime.now(TAIPEI)
     event_name = os.getenv("GITHUB_EVENT_NAME", "schedule")
     commit = os.getenv("GITHUB_SHA", "")
-    should_run, reason, target_date, window = decide(event_name, commit, now)
+    should_run, reason, target_date, window = decide(
+        event_name, commit, now, schedule_expression=os.getenv("SKYNET_SCHEDULE")
+    )
     output = os.getenv("GITHUB_OUTPUT")
     values = {
         "run": "true" if should_run else "false",

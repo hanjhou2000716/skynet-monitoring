@@ -2,9 +2,13 @@ name: Deploy React App to GitHub Pages
 on:
   repository_dispatch:
     types: [trigger_update]
-  # External Cornjob is primary at 06:40 / 14:45 Asia/Taipei. These are backups.
+  # External dispatch remains at 06:40 / 14:45 Asia/Taipei.
+  # Native afternoon takeover and retries: 14:49, 15:19, 15:45 Taipei.
+  # The gate skips any slot already verified on the current main commit.
   schedule:
     - cron: "40 23 * * *"
+    - cron: "49 6 * * *"
+    - cron: "19 7 * * *"
     - cron: "45 7 * * *"
   push:
     branches: ["main"]
@@ -34,6 +38,7 @@ jobs:
         id: decision
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKYNET_SCHEDULE: ${{ github.event.schedule || '' }}
         run: python schedule_gate.py
       - name: Record schedule gate result
         run: |
