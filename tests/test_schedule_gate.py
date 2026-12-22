@@ -101,5 +101,35 @@ class ScheduleGateTests(unittest.TestCase):
         self.assertFalse(already_succeeded(payload, "2026-09-29", "morning", "abc", self.now, run_success=True))
 
 
+class AfternoonNativeScheduleTests(unittest.TestCase):
+    def test_three_afternoon_paths_cover_exact_taipei_windows(self):
+        days = [(14,49,"49 6 * * *"), (15,19,"19 7 * * *"), (15,45,"45 7 * * *")]
+        for hour,minute,expression in days:
+            now = dt.datetime(2026,12,23,hour,minute,tzinfo=TAIPEI)
+            expected=(True,"RUN_UPDATE_MISSING_OR_DEGRADED","2026-12-23","afternoon")
+            self.assertEqual(decide("schedule","abc",now,good_status(),schedule_expression=expression),expected)
+
+    def test_duplicate_native_retry_skips_verified_today_afternoon(self):
+        now=dt.datetime(2026,12,23,15,19,tzinfo=TAIPEI)
+        record=good_status(day="2026-12-23",window="afternoon")
+        for m in record["markets"].values():
+            m["nextDueAt"]="2026-12-24T06:30:00+08:00"
+        result=decide("schedule","abc",now,record,run_checker=lambda *_:True,
+                      window_checker=lambda *_:True,schedule_expression="19 7 * * *")
+        self.assertEqual(result,(False,"SKIP_ALREADY_SUCCEEDED","2026-12-23","afternoon"))
+
+    def test_delayed_afternoon_cannot_impersonate_morning(self):
+        for h in (0,6,12):
+            now=dt.datetime(2026,12,24,h,40,tzinfo=TAIPEI)
+            fetcher=lambda: self.fail("expired afternoon should not fetch market status")
+            self.assertEqual(decide("schedule","abc",now,fetcher=fetcher,schedule_expression="45 7 * * *"),
+                             (False,"SKIP_DELAYED_AFTERNOON_OUTSIDE_WINDOW","2026-12-24","afternoon"))
+
+    def test_existing_morning_native_dispatch_unchanged(self):
+        now=dt.datetime(2026,12,23,7,40,tzinfo=TAIPEI)
+        self.assertEqual(decide("schedule","abc",now,{},schedule_expression="40 23 * * *"),
+                         (True,"RUN_UPDATE_MISSING_OR_DEGRADED","2026-12-23","morning"))
+
+
 if __name__ == "__main__":
     unittest.main()
